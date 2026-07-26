@@ -46,7 +46,7 @@ SECOND_HALF_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 YOUTUBE_URL_RE = re.compile(
-    r"https?://(?:www\.)?(?:youtube\.com/watch\?[^\s]+|youtu\.be/[^\s]+)",
+    r"https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/[^\s<>()]+",
     re.IGNORECASE,
 )
 

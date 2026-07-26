@@ -5,7 +5,8 @@ import unittest
 from generator import generate_comment, goal_to_timestamp, goal_video_minute, minute_to_seconds, seconds_to_timestamp
 from image_parser import _half_from_minute, _parse_goals_from_text
 from image_generator import generate_match_image
-from parser import Half, parse_match_results
+from output import build_comment_output
+from parser import Half, extract_youtube_urls, parse_match_results
 
 
 EXAMPLE_TEXT = """FC Kucha 3:6 FC Serega United
@@ -53,6 +54,18 @@ class ParserTests(unittest.TestCase):
         away = [g for g in match.goals if g.side == "away"]
         self.assertEqual(len(home), 6)
         self.assertEqual(len(away), 2)
+
+    def test_extract_youtube_url_variants(self) -> None:
+        urls = extract_youtube_urls(
+            "https://youtu.be/first_id https://www.youtube.com/shorts/second_id"
+        )
+        self.assertEqual(
+            urls,
+            [
+                "https://youtu.be/first_id",
+                "https://www.youtube.com/shorts/second_id",
+            ],
+        )
 
 
 HALF_FORMAT_TEXT = """1-й тайм
@@ -135,15 +148,29 @@ class HalfFormatTests(unittest.TestCase):
 
     def test_generate_comment_contains_links(self) -> None:
         match = parse_match_results(EXAMPLE_TEXT)
+        first_half_url = "https://www.youtube.com/watch?v=AAAA1111"
+        second_half_url = "https://www.youtube.com/watch?v=BBBB2222"
         comment = generate_comment(
             match,
-            "https://www.youtube.com/watch?v=AAAA1111",
-            "https://www.youtube.com/watch?v=BBBB2222",
+            first_half_url,
+            second_half_url,
         )
         self.assertIn("FC Kucha 3:6 FC Serega United", comment)
+        self.assertIn(f"1-й тайм\n{first_half_url}", comment)
+        self.assertIn(f"2-й тайм\n{second_half_url}", comment)
         self.assertIn("14:50 — Filipp PlusMinus", comment)
         self.assertIn("10:50 — Evgensky", comment)
         self.assertNotIn("15'", comment)
+
+    def test_build_comment_output_has_no_image(self) -> None:
+        match = parse_match_results(EXAMPLE_TEXT)
+        output = build_comment_output(
+            match,
+            "https://youtu.be/AAAA1111",
+            "https://youtu.be/BBBB2222",
+        )
+        self.assertIsNone(output.image_png)
+        self.assertIn("https://youtu.be/AAAA1111", output.caption)
 
     def test_generate_match_image(self) -> None:
         match = parse_match_results(PAKUTA_TEXT)
