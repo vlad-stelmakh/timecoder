@@ -13,12 +13,22 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.enums import ParseMode
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
 from dotenv import load_dotenv
 
+from confirm import ConfirmSession
+from generator import render_comment, seconds_to_timestamp
 from image_parser import parse_tournament_image
 from output import MatchOutput, build_comment_output
 from parser import Goal, Half, MatchResult, extract_youtube_urls, parse_match_results
+from video import VideoError, YouTubeVideo, youtube_preview_available
 
 load_dotenv()
 
@@ -43,6 +53,7 @@ HELP_TEXT = """Привет! Я делаю <b>таймкоды YouTube</b> по 
 class MatchForm(StatesGroup):
     waiting_image = State()
     waiting_video_urls = State()
+    confirming_frames = State()
 
 
 def _match_to_state(match: MatchResult) -> dict:
@@ -100,6 +111,64 @@ async def _send_result(message: Message, result: MatchOutput) -> None:
         await message.answer(result.caption)
 
 
+def _confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="−5с", callback_data="tc:m5"),
+                InlineKeyboardButton(text="−1с", callback_data="tc:m1"),
+                InlineKeyboardButton(text="+1с", callback_data="tc:p1"),
+                InlineKeyboardButton(text="+5с", callback_data="tc:p5"),
+            ],
+            [InlineKeyboardButton(text="✅ Подтвердить", callback_data="tc:ok")],
+            [InlineKeyboardButton(text="⏭ Без проверки (текстом)", callback_data="tc:finish")],
+        ]
+    )
+
+
+def _confirm_caption(session: ConfirmSession) -> str:
+    cur = session.current()
+    idx = session.index + 1
+    return (
+        f"Гол {idx}/{session.total()}: <b>{cur.goal.minute}'</b> — {cur.goal.scorer}\n"
+        f"Таймкод: <b>{seconds_to_timestamp(cur.seconds)}</b>\n"
+        "Тот ли момент? Подвинь кнопками или подтверди."
+    )
+
+
+async def _send_current_frame(target: Message, session: ConfirmSession) -> None:
+    frame = await asyncio.to_thread(session.frame)
+    photo = BufferedInputFile(frame, filename="frame.jpg")
+    await target.answer_photo(
+        photo=photo,
+        caption=_confirm_caption(session),
+        parse_mode=ParseMode.HTML,
+        reply_markup=_confirm_keyboard(),
+    )
+
+
+async def _finish_with_text(message: Message, state: FSMContext) -> None:
+    """Свести к обычному текстовому выводу (fallback / кнопка «без проверки»)."""
+    data = await state.get_data()
+    match = _match_from_state(data.get("match", {}))
+    urls = data.get("urls", [])
+    session: ConfirmSession | None = data.get("session")
+    if session is not None:
+        session.close()
+    if len(urls) < 2:
+        await state.clear()
+        await message.answer("Не хватает ссылок на видео. /new — начать заново.")
+        return
+    try:
+        result = build_comment_output(match, urls[0], urls[1])
+    except ValueError as exc:
+        await state.clear()
+        await message.answer(f"Ошибка: {exc}")
+        return
+    await state.clear()
+    await _send_result(message, result)
+
+
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("Привет! /new — начать. /help — инструкция.")
@@ -109,7 +178,15 @@ async def cmd_help(message: Message) -> None:
     await message.answer(HELP_TEXT, parse_mode=ParseMode.HTML)
 
 
+async def _close_session(state: FSMContext) -> None:
+    data = await state.get_data()
+    session = data.get("session")
+    if session is not None:
+        session.close()
+
+
 async def cmd_new(message: Message, state: FSMContext) -> None:
+    await _close_session(state)
     await state.clear()
     await state.set_state(MatchForm.waiting_image)
     await message.answer(
@@ -120,6 +197,7 @@ async def cmd_new(message: Message, state: FSMContext) -> None:
 
 
 async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    await _close_session(state)
     await state.clear()
     await message.answer("Отменено. /new — начать заново.")
 
@@ -170,15 +248,102 @@ async def handle_video_urls(message: Message, state: FSMContext) -> None:
 
     data = await state.get_data()
     match = _match_from_state(data.get("match", {}))
+    await state.update_data(urls=[urls[0], urls[1]])
 
-    try:
-        result = build_comment_output(match, urls[0], urls[1])
-    except ValueError as exc:
-        await message.answer(f"Ошибка: {exc}")
+    if not match.goals:
+        await state.clear()
+        await message.answer("Голы не распознаны — пришли фото чётче или с подписью. /new")
         return
 
-    await state.clear()
-    await _send_result(message, result)
+    # Полуавтомат: если можем достать кадры — даём подтвердить их по превью.
+    if not youtube_preview_available():
+        await message.answer(
+            "🎞 Превью-кадры сейчас недоступны (нужен <code>yt-dlp</code> и cookies "
+            "YouTube в <code>YT_COOKIES</code>). Выдаю таймкоды по минутам из таблицы.",
+            parse_mode=ParseMode.HTML,
+        )
+        await _finish_with_text(message, state)
+        return
+
+    wait = await message.answer("🎞 Готовлю превью-кадры голов…")
+    try:
+        first_source = YouTubeVideo(urls[0])
+        second_source = YouTubeVideo(urls[1])
+        session = ConfirmSession(match.goals, first_source, second_source)
+        await state.update_data(session=session)
+        await state.set_state(MatchForm.confirming_frames)
+        await _send_current_frame(message, session)
+        await wait.delete()
+    except VideoError as exc:
+        logger.warning("Preview unavailable: %s", exc)
+        await wait.edit_text(
+            "Не смог получить кадры из видео — выдаю таймкоды по минутам из таблицы."
+        )
+        await _finish_with_text(message, state)
+
+
+async def handle_confirm_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    session: ConfirmSession | None = data.get("session")
+    if session is None or not isinstance(callback.message, Message):
+        await callback.answer("Сессия истекла. /new — начать заново.", show_alert=True)
+        await state.clear()
+        return
+
+    action = (callback.data or "").split(":", 1)[-1]
+    deltas = {"m5": -5, "m1": -1, "p1": 1, "p5": 5}
+
+    if action == "finish":
+        await callback.answer("Ок, без проверки.")
+        await _finish_with_text(callback.message, state)
+        return
+
+    if action in deltas:
+        await callback.answer(f"{deltas[action]:+d}с")
+        session.nudge(deltas[action])
+        try:
+            frame = await asyncio.to_thread(session.frame)
+        except VideoError as exc:
+            await callback.message.answer(f"Кадр недоступен: {exc}")
+            return
+        media = InputMediaPhoto(
+            media=BufferedInputFile(frame, filename="frame.jpg"),
+            caption=_confirm_caption(session),
+            parse_mode=ParseMode.HTML,
+        )
+        await callback.message.edit_media(media=media, reply_markup=_confirm_keyboard())
+        return
+
+    if action == "ok":
+        finished = session.confirm()
+        await callback.answer("✅")
+        if finished:
+            urls = data.get("urls", [])
+            match = _match_from_state(data.get("match", {}))
+            timecodes = [(t.goal, t.seconds) for t in session.results()]
+            session.close()
+            await state.clear()
+            try:
+                comment = render_comment(match, urls[0], urls[1], timecodes)
+            except (ValueError, IndexError) as exc:
+                await callback.message.answer(f"Ошибка: {exc}")
+                return
+            await callback.message.answer(comment)
+            return
+        try:
+            frame = await asyncio.to_thread(session.frame)
+        except VideoError as exc:
+            await callback.message.answer(f"Кадр недоступен: {exc}")
+            return
+        media = InputMediaPhoto(
+            media=BufferedInputFile(frame, filename="frame.jpg"),
+            caption=_confirm_caption(session),
+            parse_mode=ParseMode.HTML,
+        )
+        await callback.message.edit_media(media=media, reply_markup=_confirm_keyboard())
+        return
+
+    await callback.answer()
 
 
 async def handle_outside_flow(message: Message, state: FSMContext) -> None:
@@ -212,6 +377,11 @@ async def main() -> None:
         handle_video_urls,
         MatchForm.waiting_video_urls,
         F.text,
+    )
+    dp.callback_query.register(
+        handle_confirm_callback,
+        MatchForm.confirming_frames,
+        F.data.startswith("tc:"),
     )
     dp.message.register(handle_outside_flow, F.text)
 
