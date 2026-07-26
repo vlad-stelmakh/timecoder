@@ -13,10 +13,25 @@ from PIL import Image, ImageEnhance, ImageOps
 from generator import HALF_MINUTES
 from parser import Goal, Half, MatchResult
 
+# OCR часто путает цифры минуты с похожими буквами (кириллица/латиница):
+# 3↔З, 0↔О/O/o, 6↔б, 1↔І/і/l/I. Нормализуем их только в позиции минуты.
+_DIGIT_HOMOGLYPHS = str.maketrans(
+    {
+        "З": "3", "з": "3",
+        "О": "0", "о": "0", "O": "0", "o": "0",
+        "б": "6",
+        "І": "1", "і": "1", "l": "1", "I": "1",
+    }
+)
+_MINUTE = r"[0-9ЗзОоOoбІіlI]{1,2}"
 GOAL_CHUNK_RE = re.compile(
-    r"(\d{1,2})\s*['′`´\"]+\s*(.+?)(?=\s*\d{1,2}\s*['′`´\"]|$)",
+    rf"({_MINUTE})\s*['′`´\"]+\s*(.+?)(?=\s*{_MINUTE}\s*['′`´\"]|$)",
     re.DOTALL,
 )
+
+
+def _minute_to_int(token: str) -> int:
+    return int(token.translate(_DIGIT_HOMOGLYPHS))
 SCORE_RE = re.compile(r"\b(\d{1,2})\s*[-–—]\s*(\d{1,2})\b")
 TEAM_RE = re.compile(r"^(?:FC|YFC|ФК)\s+[A-Za-zА-Яа-яЁё0-9][\w\s\-]*$", re.IGNORECASE)
 BALL_CHARS = "⚽●◦·•°|"
@@ -77,7 +92,7 @@ def _clean_scorer(text: str) -> str:
         text = text.replace(ch, " ")
     text = re.sub(r"\s+", " ", text).strip(" -—.,\"")
     # убрать хвосты следующего гола
-    text = re.sub(r"\s+\d{1,2}\s*['′`´\"].*$", "", text)
+    text = re.sub(rf"\s+{_MINUTE}\s*['′`´\"].*$", "", text)
     return text.strip()
 
 
@@ -106,8 +121,8 @@ def _parse_goals_from_text(text: str, side: str) -> list[Goal]:
     goals: list[Goal] = []
     text = text.replace("\n", " ")
     for match in GOAL_CHUNK_RE.finditer(text):
-        minute = int(match.group(1))
-        if minute > 90:
+        minute = _minute_to_int(match.group(1))
+        if minute <= 0 or minute > 90:
             continue
         scorer = _clean_scorer(match.group(2))
         if not _is_valid_scorer(scorer):

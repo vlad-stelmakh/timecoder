@@ -103,6 +103,17 @@ class ImageParserTests(unittest.TestCase):
         self.assertEqual(len(goals), 2)
         self.assertEqual(goals[1].minute, 41)
 
+    def test_split_goals_with_ocr_homoglyph_minute(self) -> None:
+        # OCR читает минуту 33' как 3З' (кириллическая З) — гол не должен
+        # приклеиваться к предыдущему забившему.
+        text = "21' Zhenya Otvetra (Oleg Slepanov) 3З' Slepanov"
+        goals = _parse_goals_from_text(text, "home")
+        self.assertEqual(len(goals), 2)
+        self.assertEqual(goals[0].minute, 21)
+        self.assertEqual(goals[0].scorer, "Zhenya Otvetra (Oleg Slepanov)")
+        self.assertEqual(goals[1].minute, 33)
+        self.assertEqual(goals[1].half, Half.SECOND)
+
     def test_extract_ocr_texts_formats(self) -> None:
         from image_parser import _extract_ocr_texts
 
