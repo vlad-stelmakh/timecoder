@@ -1,12 +1,26 @@
 """Тесты парсера и генератора."""
 
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 
-from generator import generate_comment, goal_to_timestamp, goal_video_minute, minute_to_seconds, seconds_to_timestamp
+from confirm import ConfirmSession
+from generator import (
+    generate_comment,
+    goal_to_seconds,
+    goal_to_timestamp,
+    goal_video_minute,
+    minute_to_seconds,
+    render_comment,
+    seconds_to_timestamp,
+)
 from image_parser import _half_from_minute, _parse_goals_from_text
 from image_generator import generate_match_image
 from output import build_comment_output
-from parser import Half, extract_youtube_urls, parse_match_results
+from parser import Goal, Half, MatchResult, extract_youtube_urls, parse_match_results
+from video import LocalVideo, VideoError, extract_frame, probe_duration
 
 
 EXAMPLE_TEXT = """FC Kucha 3:6 FC Serega United
@@ -187,6 +201,151 @@ class HalfFormatTests(unittest.TestCase):
         match = parse_match_results(PAKUTA_TEXT)
         png = generate_match_image(match)
         self.assertTrue(png.startswith(b"\x89PNG"))
+
+
+class _FakeSource:
+    """Заглушка источника кадров для проверки логики ConfirmSession."""
+
+    def __init__(self) -> None:
+        self.calls: list[float] = []
+        self.closed = False
+
+    def frame_at(self, seconds: float) -> bytes:
+        self.calls.append(seconds)
+        return b"\xff\xd8fake-jpeg"
+
+    def duration(self):
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class ConfirmSessionLogicTests(unittest.TestCase):
+    def _session(self):
+        goals = [
+            Goal(minute=3, scorer="First Scorer", half=Half.FIRST),
+            Goal(minute=41, scorer="Second Scorer", half=Half.SECOND),
+        ]
+        first, second = _FakeSource(), _FakeSource()
+        return ConfirmSession(goals, first, second), first, second
+
+    def test_candidates_and_routing(self) -> None:
+        session, first, second = self._session()
+        self.assertEqual(session.total(), 2)
+        self.assertEqual(session.current().seconds, goal_to_seconds(session.current().goal))
+        session.frame()
+        self.assertEqual(first.calls, [3 * 60 - 10])  # 1-й тайм -> first source
+        self.assertEqual(second.calls, [])
+
+    def test_nudge_and_confirm_flow(self) -> None:
+        session, first, second = self._session()
+        session.nudge(-5)
+        session.nudge(1)
+        self.assertEqual(session.current().seconds, 3 * 60 - 10 - 4)
+        self.assertFalse(session.confirm())  # ещё есть 2-й гол
+        self.assertEqual(session.current().goal.minute, 41)
+        session.frame()
+        self.assertEqual(second.calls, [(41 - 25) * 60 - 10])  # 2-й тайм -> second source
+        self.assertTrue(session.confirm())  # последний
+        self.assertTrue(session.done())
+        results = session.results()
+        self.assertEqual(results[0].seconds, 3 * 60 - 10 - 4)
+        self.assertEqual(results[1].seconds, (41 - 25) * 60 - 10)
+
+    def test_nudge_clamped_at_zero(self) -> None:
+        session, _first, _second = self._session()
+        for _ in range(1000):
+            session.nudge(-5)
+        self.assertEqual(session.current().seconds, 0)
+
+    def test_close_closes_sources(self) -> None:
+        session, first, second = self._session()
+        session.close()
+        self.assertTrue(first.closed)
+        self.assertTrue(second.closed)
+
+
+class RenderCommentTests(unittest.TestCase):
+    def test_render_uses_confirmed_seconds(self) -> None:
+        match = MatchResult(
+            home_team="FC A",
+            away_team="FC B",
+            score_home=1,
+            score_away=1,
+            goals=[
+                Goal(minute=3, scorer="First Scorer", half=Half.FIRST),
+                Goal(minute=41, scorer="Second Scorer", half=Half.SECOND),
+            ],
+        )
+        comment = render_comment(
+            match,
+            "https://youtu.be/AAA",
+            "https://youtu.be/BBB",
+            [(match.goals[0], 170), (match.goals[1], 950)],
+        )
+        self.assertIn("FC A 1:1 FC B", comment)
+        self.assertIn("1-й тайм\nhttps://youtu.be/AAA", comment)
+        self.assertIn("2:50 — First Scorer", comment)
+        self.assertIn("2-й тайм\nhttps://youtu.be/BBB", comment)
+        self.assertIn("15:50 — Second Scorer", comment)
+
+    def test_render_rejects_bad_url(self) -> None:
+        match = MatchResult(None, None, None, None, [Goal(3, "X", Half.FIRST)])
+        with self.assertRaises(ValueError):
+            render_comment(match, "not-a-url", "https://youtu.be/BBB", [(match.goals[0], 10)])
+
+
+def _ffmpeg_available() -> bool:
+    return shutil.which("ffmpeg") is not None
+
+
+@unittest.skipUnless(_ffmpeg_available(), "ffmpeg не установлен")
+class VideoFrameTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._dir = tempfile.mkdtemp(prefix="timecoder_test_")
+        cls.video = os.path.join(cls._dir, "test.mp4")
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=120:size=320x240:rate=10",
+                "-pix_fmt", "yuv420p", cls.video,
+            ],
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls._dir, ignore_errors=True)
+
+    def test_extract_frame_returns_jpeg(self) -> None:
+        frame = extract_frame(self.video, 4.0)
+        self.assertTrue(frame.startswith(b"\xff\xd8"))  # JPEG magic
+        self.assertGreater(len(frame), 500)
+
+    def test_extract_frame_missing_file(self) -> None:
+        with self.assertRaises(VideoError):
+            extract_frame(os.path.join(self._dir, "nope.mp4"), 1.0)
+
+    def test_probe_duration(self) -> None:
+        dur = probe_duration(self.video)
+        self.assertIsNotNone(dur)
+        self.assertAlmostEqual(dur, 120.0, delta=2.0)
+
+    def test_confirm_session_with_real_video(self) -> None:
+        # Гол на 1-й минуте -> кандидат 50с (в пределах 120-секундного видео).
+        goals = [Goal(minute=1, scorer="Real Scorer", half=Half.FIRST)]
+        source = LocalVideo(self.video)
+        session = ConfirmSession(goals, source, LocalVideo(self.video))
+        self.assertEqual(session.current().seconds, 50)
+        frame = session.frame()
+        self.assertTrue(frame.startswith(b"\xff\xd8"))
+        session.nudge(5)
+        self.assertEqual(session.current().seconds, 55)
+        frame2 = session.frame()
+        self.assertTrue(frame2.startswith(b"\xff\xd8"))
+        self.assertTrue(session.confirm())
 
 
 if __name__ == "__main__":

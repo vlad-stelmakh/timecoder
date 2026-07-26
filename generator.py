@@ -66,6 +66,39 @@ def build_youtube_link(video_id: str, seconds: int) -> str:
     return f"https://www.youtube.com/watch?v={video_id}&t={seconds}s"
 
 
+def _build_header(match: MatchResult) -> str:
+    if match.home_team and match.away_team:
+        if match.score_home is not None and match.score_away is not None:
+            return (
+                f"⚽ {match.home_team} {match.score_home}:{match.score_away} "
+                f"{match.away_team}"
+            )
+        return f"⚽ {match.home_team} — {match.away_team}"
+    return "⚽ Голы матча"
+
+
+def _validated_urls(first_half_url: str, second_half_url: str) -> tuple[str, str]:
+    if not extract_video_id(first_half_url):
+        raise ValueError("Некорректная ссылка на 1-й тайм.")
+    if not extract_video_id(second_half_url):
+        raise ValueError("Некорректная ссылка на 2-й тайм.")
+    return first_half_url.strip(), second_half_url.strip()
+
+
+def _render(
+    match: MatchResult,
+    first_half_url: str,
+    second_half_url: str,
+    lines_for: dict[Half, list[str]],
+) -> str:
+    lines = [_build_header(match), ""]
+    lines.extend(["1-й тайм", first_half_url])
+    lines.extend(lines_for.get(Half.FIRST, []))
+    lines.extend(["", "2-й тайм", second_half_url])
+    lines.extend(lines_for.get(Half.SECOND, []))
+    return "\n".join(lines).strip()
+
+
 def generate_comment(
     match: MatchResult,
     first_half_url: str,
@@ -74,40 +107,30 @@ def generate_comment(
     if not match.goals:
         raise ValueError("Не найдено ни одного гола. Проверьте формат текста с результатами.")
 
-    first_id = extract_video_id(first_half_url)
-    second_id = extract_video_id(second_half_url)
-    if not first_id:
-        raise ValueError("Некорректная ссылка на 1-й тайм.")
-    if not second_id:
-        raise ValueError("Некорректная ссылка на 2-й тайм.")
+    first_half_url, second_half_url = _validated_urls(first_half_url, second_half_url)
 
-    first_half_url = first_half_url.strip()
-    second_half_url = second_half_url.strip()
+    lines_for: dict[Half, list[str]] = {Half.FIRST: [], Half.SECOND: []}
+    for goal in match.goals:
+        lines_for[goal.half].append(f"{goal_to_timestamp(goal)} — {goal.scorer}")
 
-    if match.home_team and match.away_team:
-        if match.score_home is not None and match.score_away is not None:
-            header = (
-                f"⚽ {match.home_team} {match.score_home}:{match.score_away} "
-                f"{match.away_team}\n"
-            )
-        else:
-            header = f"⚽ {match.home_team} — {match.away_team}\n"
-    else:
-        header = "⚽ Голы матча\n"
+    return _render(match, first_half_url, second_half_url, lines_for)
 
-    lines = [header.rstrip(), ""]
 
-    first_half_goals = [g for g in match.goals if g.half == Half.FIRST]
-    second_half_goals = [g for g in match.goals if g.half == Half.SECOND]
+def render_comment(
+    match: MatchResult,
+    first_half_url: str,
+    second_half_url: str,
+    timecodes: list[tuple[Goal, int]],
+) -> str:
+    """Итоговый комментарий из подтверждённых секунд (полуавтомат по кадрам)."""
+    if not timecodes:
+        raise ValueError("Нет подтверждённых таймкодов.")
 
-    lines.extend(["1-й тайм", first_half_url])
-    if first_half_goals:
-        for goal in first_half_goals:
-            lines.append(f"{goal_to_timestamp(goal)} — {goal.scorer}")
+    first_half_url, second_half_url = _validated_urls(first_half_url, second_half_url)
 
-    lines.extend(["", "2-й тайм", second_half_url])
-    if second_half_goals:
-        for goal in second_half_goals:
-            lines.append(f"{goal_to_timestamp(goal)} — {goal.scorer}")
+    lines_for: dict[Half, list[str]] = {Half.FIRST: [], Half.SECOND: []}
+    for goal, seconds in timecodes:
+        line = f"{seconds_to_timestamp(max(0, int(seconds)))} — {goal.scorer}"
+        lines_for[goal.half].append(line)
 
-    return "\n".join(lines).strip()
+    return _render(match, first_half_url, second_half_url, lines_for)
