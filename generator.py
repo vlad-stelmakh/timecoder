@@ -46,11 +46,11 @@ def extract_video_id(url: str) -> str | None:
     parsed = urlparse(url.strip())
     host = parsed.netloc.lower()
 
-    if "youtu.be" in host:
+    if host == "youtu.be" or host.endswith(".youtu.be"):
         video_id = parsed.path.lstrip("/").split("/")[0]
         return video_id or None
 
-    if "youtube.com" in host:
+    if host in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
         if parsed.path == "/watch":
             query = parse_qs(parsed.query)
             video_ids = query.get("v", [])
@@ -81,6 +81,9 @@ def generate_comment(
     if not second_id:
         raise ValueError("Некорректная ссылка на 2-й тайм.")
 
+    first_half_url = first_half_url.strip()
+    second_half_url = second_half_url.strip()
+
     if match.home_team and match.away_team:
         if match.score_home is not None and match.score_away is not None:
             header = (
@@ -97,14 +100,13 @@ def generate_comment(
     first_half_goals = [g for g in match.goals if g.half == Half.FIRST]
     second_half_goals = [g for g in match.goals if g.half == Half.SECOND]
 
+    lines.extend(["1-й тайм", first_half_url])
     if first_half_goals:
-        lines.append("1-й тайм")
         for goal in first_half_goals:
             lines.append(f"{goal_to_timestamp(goal)} — {goal.scorer}")
-        lines.append("")
 
+    lines.extend(["", "2-й тайм", second_half_url])
     if second_half_goals:
-        lines.append("2-й тайм")
         for goal in second_half_goals:
             lines.append(f"{goal_to_timestamp(goal)} — {goal.scorer}")
 
